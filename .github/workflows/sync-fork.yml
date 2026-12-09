@@ -1,0 +1,61 @@
+name: Sync fork with upstream
+
+on:
+  schedule:
+    - cron: '17 9 * * *'   # every day at 09:17 UTC (01:17 Pacific)
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: 'Space-separated branches to sync (leave empty for all)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync branches from upstream
+        env:
+          # Optional: add a SYNC_TOKEN secret (classic PAT with repo + workflow
+          # scopes) if the default token can't read the upstream repo or
+          # upstream changes files under .github/workflows.
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ONLY: ${{ inputs.branches }}
+        run: |
+          set -u
+          if [ -n "${ONLY:-}" ]; then
+            branches="$ONLY"
+          else
+            # Every branch except this workflow's branch and Odoo's CI scratch
+            # branches (staging.* / tmp.*), which upstream rewrites constantly.
+            branches=$(gh api --paginate "repos/$REPO/branches?per_page=100" --jq '.[].name' \
+              | grep -Ev '^(fork-sync|staging\..*|tmp\..*)$')
+          fi
+
+          ok=0; failed=0; failed_list=""
+          for b in $branches; do
+            if out=$(gh api -X POST "repos/$REPO/merge-upstream" -f branch="$b" 2>&1); then
+              echo "✓ $b: $(echo "$out" | jq -r '.message // .merge_type' 2>/dev/null)"
+              ok=$((ok+1))
+            else
+              echo "✗ $b: $out"
+              failed=$((failed+1)); failed_list="$failed_list $b"
+            fi
+          done
+
+          {
+            echo "### Fork sync"
+            echo "- Synced or already up to date: $ok"
+            echo "- Failed: $failed${failed_list:+ ($failed_list )}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Fail the run (so GitHub emails you) only if something failed.
+          [ "$failed" -eq 0 ]
